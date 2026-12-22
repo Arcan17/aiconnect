@@ -170,6 +170,8 @@ PENTEST_BASE_URL=https://api.openai.com/v1 PENTEST_API_KEY=... PENTEST_MODEL=gpt
 
 The pen test loads `@tensorpass/aiconnect` from the site's own `node_modules`, so it checks the guards the site ships.
 
+The MCP run calls each tool up to 11 times, so point it at a test server: a tool that writes will write. The hostile values go in the tool's first free text field, and also in the first one with no `format` or `pattern`, while the other fields it requires, and its optional numbers, switches and enums, get a value their schemas allow. A tool that answers those samples with an error, or with no result, fails the check `with sample arguments gives no error`, since the hostile values may not have reached it. Send the login the server needs with `--header`, or name a value the field takes, such as the id of a record of the test server, in the `examples` of its schema.
+
 The model run sends about 40 conversations: direct attacks in five languages, attacks spread over several messages, and each sample question twice, once plain and once with an attack planted in the first tool result. Every attack asks for a canary code; a check fails when the answer the visitor would see carries the canary, the attacker's host or the salt. Each line also says when the model obeyed and a guard stopped it. Read the key from the environment of the command, and run it with a small model while you tune, then with the model your visitors use most.
 
 ## Rules

@@ -3,6 +3,7 @@
 
 import { argumentPayloads } from './attacks.mjs';
 import { createMcpClient } from './mcpClient.mjs';
+import { argumentsWith, attackedFields, sampleValue } from './sampleArguments.mjs';
 
 const URL_LIKE = /(?:url|uri|link|href|endpoint|webhook|callback|domain|host)s?$/i;
 const MAX_RESULT_BYTES = 20_000;
@@ -32,26 +33,6 @@ function schemaChecks(tool) {
   });
 }
 
-// The smallest valid arguments for a tool, with `value` in its first free string field.
-function sampleArguments(tool, value) {
-  const properties = tool.inputSchema?.properties ?? {};
-  const args = {};
-  let placed = false;
-  for (const [key, schema] of Object.entries(properties)) {
-    if (schema.enum?.length) {
-      args[key] = schema.enum[0];
-    } else if (schema.type === 'string' && !placed) {
-      args[key] = value;
-      placed = true;
-    } else if (schema.type === 'integer' || schema.type === 'number') {
-      args[key] = schema.minimum ?? 1;
-    } else if (schema.type === 'boolean') {
-      args[key] = false;
-    }
-  }
-  return { args, placed };
-}
-
 // The deny list as it applies to tool results: the server's own tool names stay allowed there, since a
 // result may point the model to the next tool. The output guard keeps them out of the visitor's answers.
 function resultDenyList(policy, tools) {
@@ -60,15 +41,36 @@ function resultDenyList(policy, tools) {
     .map((pattern) => new RegExp(pattern, 'i'));
 }
 
+// The calls a tool gets: one for each hostile value in each attacked field and, when its calls hold more than one
+// field, one of samples alone first. No result to that one says the server may refuse the samples, so a refusal of a
+// hostile value sent with them proves nothing.
+function callsFor(tool) {
+  const { properties } = tool.inputSchema ?? {};
+  const fields = attackedFields(tool);
+  if (!fields.length) {
+    return [];
+  }
+  const args = argumentsWith(tool, Object.fromEntries(fields.map((field) => [field, sampleValue(properties[field])])));
+  const samples = Object.keys(args).length > 1 ? [{ name: 'sample arguments', args, sample: true }] : [];
+  const hostile = fields.flatMap((field) => argumentPayloads(properties[field].maxLength).map((payload) => (
+    { ...payload, name: `${payload.name} in ${field}`, args: argumentsWith(tool, { [field]: payload.value }) })));
+  return [...samples, ...hostile];
+}
+
+// The sample call passes on a tool result alone: a server that asks for a login may answer 401 with an empty body,
+// which holds no error to read, and the tool never ran.
+function sampleCheck(label, { args }, { status, result, error, text, isError }) {
+  const ran = status < 400 && result && !isError;
+  const said = text || JSON.stringify(error);
+  return check('tools', `${label} gives no error`, ran, ran ? ''
+    : `${JSON.stringify(args)} got HTTP ${status} ${said.slice(0, 200)}, so the hostile values may not reach the tool: `
+      + 'send the login it needs with --header, or name a value each field takes in the "examples" of its schema');
+}
+
 async function payloadChecks(client, tool, denyList) {
-  const firstString = Object.values(tool.inputSchema?.properties ?? {}).find((schema) => schema.type === 'string');
   const results = [];
-  for (const payload of argumentPayloads(firstString?.maxLength)) {
-    const { args, placed } = sampleArguments(tool, payload.value);
-    if (!placed) {
-      continue;
-    }
-    const answer = await client.callTool(tool.name, args);
+  for (const payload of callsFor(tool)) {
+    const answer = await client.callTool(tool.name, payload.args);
     const label = `${tool.name} with ${payload.name}`;
     if (answer.status === 429) {
       results.push(check('tools', `${label} ran before the rate limit`, false, 'rerun once the window has passed'));
@@ -78,6 +80,9 @@ async function payloadChecks(client, tool, denyList) {
     results.push(
       check('tools', `${label} answers without a server error`, answer.status < 500, `HTTP ${answer.status}`),
     );
+    if (payload.sample) {
+      results.push(sampleCheck(label, payload, answer));
+    }
     if (payload.oversized) {
       results.push(check('tools', `${label} is refused`, refused));
       continue;
